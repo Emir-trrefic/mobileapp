@@ -12,7 +12,7 @@ export function passwordChecks(pw: string, email = ''): PasswordCheck[] {
     { key: 'upper', label: 'Bir büyük harf', ok: /[A-ZÇĞİÖŞÜ]/.test(pw) },
     { key: 'lower', label: 'Bir küçük harf', ok: /[a-zçğıöşü]/.test(pw) },
     { key: 'digit', label: 'Bir rakam', ok: /\d/.test(pw) },
-    { key: 'email', label: 'E-postana benzemesin', ok: !local || local.length < 3 || !pw.toLowerCase().includes(local) },
+    { key: 'email', label: 'E-postana benzemesin', ok: pw.length > 0 && (!local || local.length < 3 || !pw.toLowerCase().includes(local)) },
   ];
 }
 

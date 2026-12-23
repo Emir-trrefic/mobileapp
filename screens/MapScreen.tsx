@@ -1,9 +1,10 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
-  Animated,
+  AppState,
   FlatList,
+  Keyboard,
   Linking,
   NativeScrollEvent,
   NativeSyntheticEvent,
@@ -15,29 +16,34 @@ import {
   View,
 } from 'react-native';
 // iOS'ta varsayılan sağlayıcı Apple Haritalar'dır (provider verilmez; Google Haritalar kullanılmaz).
-import MapView, { Marker } from 'react-native-maps';
+import MapView, { Circle } from 'react-native-maps';
 import type { Region } from 'react-native-maps';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import AddVenueModal from '../components/AddVenueModal';
-import CafeBuilding, { BUILDING_SIZE, buildingTier } from '../components/CafeBuilding';
-import CafeScene from '../components/CafeScene';
 import AnimatedButton from '../components/AnimatedButton';
-import BellButton from '../components/BellButton';
-import Backdrop from '../components/Backdrop';
+import CafeScene from '../components/CafeScene';
+import { ClusterMarker, VenueMarker } from '../components/MapMarkers';
+import MapSearch from '../components/MapSearch';
+import type { Filter } from '../components/MapSearch';
 import { FadeIn } from '../components/Transition';
+import VenueCard, { VenueCardSkeleton } from '../components/VenueCard';
+import { clusterVenues, regionOf } from '../lib/cluster';
+import type { Cluster } from '../lib/cluster';
 import { distanceMeters } from '../lib/geo';
-import { friendly, isNetworkError } from '../lib/errors';
+import { friendly } from '../lib/errors';
 import { success, tap, warning } from '../lib/haptics';
 import { useGps } from '../lib/location';
 import { useInsets, useTabBarSpace } from '../lib/layout';
+import { darkMap, lightMap } from '../lib/mapStyle';
 import { supabase } from '../lib/supabase';
 import { useColors, useStyles } from '../lib/theme';
 import type { Palette } from '../lib/theme';
 import type { ActiveCheckin, Venue } from '../lib/types';
-import { categoryIcon, fmtDistance, peopleCount, venueTitle } from '../lib/venue';
+import { peopleCount, venueTitle } from '../lib/venue';
 
 type Props = {
+  visible: boolean; // harita sekmesi önde mi (değilken yenileme ve 3D durur)
   active: ActiveCheckin | null;
   onCheckedIn: () => void;
   onOpenVenue: () => void;
@@ -46,170 +52,22 @@ type Props = {
   onOpenNotifications: () => void;
 };
 
+type LatLng = { lat: number; lng: number };
+
 const GAP = 12;
+const NEAR_M = 800; // "Yürüme mesafesi" süzgeci
+const HOME_RADIUS = 2500;
+const M_PER_DEG = 111_320;
+const TILT = 48; // 3D haritada kameranın eğimi
+const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
 
-// Haritadaki kafe pini: kahve simgesi + canlı kişi sayısı.
-function VenueMarker({
-  venue,
-  selected,
-  mine,
-  onPress,
-}: {
-  venue: Venue;
-  selected: boolean;
-  mine: boolean;
-  onPress: () => void;
-}) {
-  const c = useColors();
-  const styles = useStyles(makeStyles);
-  const [track, setTrack] = useState(true);
-  const tier = buildingTier(venue.my_visits ?? 0);
-
-  useEffect(() => {
-    setTrack(true);
-    const t = setTimeout(() => setTrack(false), 900);
-    return () => clearTimeout(t);
-  }, [selected, mine, venue.active_count, venue.demo_people, tier, c.scheme]);
-
-  return (
-    <Marker
-      coordinate={{ latitude: venue.lat, longitude: venue.lng }}
-      onPress={onPress}
-      tracksViewChanges={track}
-      anchor={{ x: 0.5, y: 1 }}
-      zIndex={selected ? 10 : tier > 0 ? 5 : 1}
-    >
-      {tier > 0 ? (
-        // Daha önce gidilen kafe: küçük 3D bina (ziyaret arttıkça büyür)
-        <View style={{ width: BUILDING_SIZE[tier as 1 | 2 | 3] + 12, alignItems: 'center' }}>
-          <CafeBuilding tier={tier as 1 | 2 | 3} selected={selected} here={mine} />
-          {peopleCount(venue) > 0 ? (
-            <View style={[styles.pinBadge, { top: 2, right: 0 }]}>
-              <Text style={styles.pinBadgeText}>{peopleCount(venue)}</Text>
-            </View>
-          ) : null}
-        </View>
-      ) : (
-        <View style={styles.markerWrap}>
-          <View style={[styles.pin, selected && styles.pinSelected, mine && styles.pinMine]}>
-            <Ionicons name={categoryIcon(venue.category)} size={20} color={c.accentLight} />
-            {peopleCount(venue) > 0 ? (
-              <View style={styles.pinBadge}>
-                <Text style={styles.pinBadgeText}>{peopleCount(venue)}</Text>
-              </View>
-            ) : null}
-          </View>
-          <View style={[styles.pinTail, selected && styles.pinTailSelected, mine && styles.pinTailMine]} />
-        </View>
-      )}
-    </Marker>
-  );
-}
-
-// Alttaki yana kayan mekan kartı. memo: kaydırırken sadece değişen kart yeniden çizilir (akıcılık).
-const VenueCard = memo(function VenueCard({
-  venue,
-  width,
-  selected,
-  here,
-  busy,
-  distance,
-  accuracy,
-  onSelect,
-  onCheckIn,
-  onOpenVenue,
-}: {
-  venue: Venue;
-  width: number;
-  selected: boolean;
-  distance: number; // canlı GPS'ten hesaplanan mesafe
-  accuracy: number; // GPS doğruluğu (m)
-  here: boolean;
-  busy: boolean;
-  onSelect: (id: string) => void; // seçili değilse konumuna git, seçiliyse 3D halini aç
-  onCheckIn: (id: string) => void;
-  onOpenVenue: () => void;
-}) {
-  const c = useColors();
-  const styles = useStyles(makeStyles);
-  // Sunucuyla aynı kural: yarıçap + (en fazla 25 m) GPS doğruluk payı.
-  const inRange = distance - Math.min(accuracy, 25) <= venue.radius_m;
-  const lift = useRef(new Animated.Value(selected ? 1 : 0)).current;
-  const press = useRef(new Animated.Value(1)).current;
-
-  // Seçili kart hafifçe büyür ve çerçevesi parlar.
-  useEffect(() => {
-    Animated.spring(lift, { toValue: selected ? 1 : 0, useNativeDriver: true, speed: 14, bounciness: 8 }).start();
-  }, [selected, lift]);
-
-  const to = (v: number) => Animated.spring(press, { toValue: v, useNativeDriver: true, speed: 40, bounciness: 6 }).start();
-
-  return (
-    <Animated.View
-      style={{
-        width,
-        marginRight: GAP,
-        opacity: lift.interpolate({ inputRange: [0, 1], outputRange: [0.86, 1] }),
-        transform: [
-          { scale: Animated.multiply(lift.interpolate({ inputRange: [0, 1], outputRange: [0.965, 1] }), press) },
-        ],
-      }}
-    >
-      <Pressable onPress={() => onSelect(venue.id)} onPressIn={() => to(0.98)} onPressOut={() => to(1)} style={[styles.card, selected && styles.cardSelected]}>
-        <View style={styles.cardTop}>
-          <View style={styles.emojiTile}>
-            <Ionicons name={categoryIcon(venue.category)} size={24} color={c.accent} />
-          </View>
-          <View style={{ flex: 1 }}>
-            <View style={styles.nameRow}>
-              <Text style={[styles.cardName, { flexShrink: 1 }]} numberOfLines={1}>
-                {venueTitle(venue.name)}
-              </Text>
-              {venue.is_demo ? (
-                <View style={styles.demoTag}>
-                  <Text style={styles.demoTagText}>DEMO</Text>
-                </View>
-              ) : null}
-            </View>
-            <Text style={styles.cardMeta}>
-              {fmtDistance(distance)} · {inRange ? 'check-in için yakınsın' : 'uzakta'}
-            </Text>
-          </View>
-        </View>
-
-        <View style={styles.liveRow}>
-          <View style={[styles.dot, { backgroundColor: peopleCount(venue) > 0 ? c.success : c.border }]} />
-          <Text style={styles.liveCount}>
-            {peopleCount(venue) > 0 ? `${peopleCount(venue)} kişi şu an burada` : 'Şu an kimse yok'}
-          </Text>
-        </View>
-
-        {here ? (
-          <AnimatedButton title="Buradasın · Kişileri gör" icon="people" variant="soft" onPress={onOpenVenue} compact noEnter />
-        ) : inRange ? (
-          <AnimatedButton title="Check-in yap" icon="location" onPress={() => onCheckIn(venue.id)} loading={busy} compact noEnter />
-        ) : (
-          <AnimatedButton
-            title={`${Math.max(1, Math.round(distance - Math.min(accuracy, 25) - venue.radius_m))} m daha yaklaşman gerek`}
-            variant="ghost"
-            disabled
-            onPress={() => {}}
-            compact
-            noEnter
-          />
-        )}
-      </Pressable>
-    </Animated.View>
-  );
-});
-
-export default function MapScreen({ active, onCheckedIn, onOpenVenue, onImmersive, notifCount, onOpenNotifications }: Props) {
+export default function MapScreen({ visible, active, onCheckedIn, onOpenVenue, onImmersive, notifCount, onOpenNotifications }: Props) {
   const c = useColors();
   const styles = useStyles(makeStyles);
   const insets = useInsets();
   const space = useTabBarSpace();
-  const { width } = useWindowDimensions();
-  const CARD_W = Math.round(width * 0.84);
+  const { width, height } = useWindowDimensions();
+  const CARD_W = Math.round(Math.min(width * 0.86, 380));
   const STEP = CARD_W + GAP;
 
   const mapRef = useRef<MapView>(null);
@@ -217,37 +75,157 @@ export default function MapScreen({ active, onCheckedIn, onOpenVenue, onImmersiv
 
   const gps = useGps();
   const coords = useMemo(() => (gps.fix ? { lat: gps.fix.lat, lng: gps.fix.lng } : null), [gps.fix]);
-  const coordsRef = useRef(coords);
+  const coordsRef = useRef<LatLng | null>(coords);
   coordsRef.current = coords;
-  const anchor = useRef<{ lat: number; lng: number } | null>(null);
 
   const [venues, setVenues] = useState<Venue[]>([]);
-  const [busyVenue, setBusyVenue] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [searching, setSearching] = useState(false); // "Bu bölgede ara" sürüyor
+  const [filter, setFilter] = useState<Filter>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [region, setRegion] = useState<Region | null>(null);
+  const [tilted, setTilted] = useState(true);
+  const [away, setAway] = useState(false); // harita, kafeleri getirilen yerden uzaklaştı
+  const [area, setArea] = useState(false); // başka bir bölgenin kafeleri gösteriliyor
+  const [busyVenue, setBusyVenue] = useState<string | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [adding, setAdding] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [canDemo, setCanDemo] = useState(__DEV__); // test aşaması / mağaza incelemesi hesabı (014)
-  const [sceneVenue, setSceneVenue] = useState<Venue | null>(null); // 3D hali açık olan kafe
+  const [sceneVenue, setSceneVenue] = useState<Venue | null>(null); // içi (3D) açık olan kafe
+  const [warm, setWarm] = useState(false); // 3D motor, harita oturduktan sonra arkada hazırlanır
+
   useEffect(() => {
     onImmersive?.(!!sceneVenue);
   }, [sceneVenue]); // eslint-disable-line react-hooks/exhaustive-deps
-  const region = useRef<Region | null>(null); // haritanın o anki görünümü (yakınlaştırma düğmeleri için)
 
-  const fetchVenues = useCallback(async (lat: number, lng: number) => {
-    const { data, error } = await supabase.rpc('venues_nearby', { p_lat: lat, p_lng: lng, p_max_m: 2500 });
+  // Kafelerin getirildiği merkez ve yarıçap. Bölge araması yapılmadıysa kullanıcının konumu.
+  const anchor = useRef<(LatLng & { r: number }) | null>(null);
+  const areaRef = useRef(area);
+  areaRef.current = area;
+  const reqId = useRef(0);
+
+  const fetchVenues = useCallback(async (lat: number, lng: number, r = HOME_RADIUS): Promise<Venue[] | null> => {
+    const my = ++reqId.current;
+    const { data, error } = await supabase.rpc('venues_nearby', { p_lat: lat, p_lng: lng, p_max_m: Math.round(r) });
+    if (my !== reqId.current) return null; // daha yeni bir istek var
     if (error) {
-      // İnternet yoksa üstteki şerit zaten gösteriyor; her yenilemede pencere açılıp birikmesin.
-      if (!isNetworkError(error)) Alert.alert('Kafeler alınamadı', friendly(error));
-      return;
+      setLoadError(friendly(error, 'Kafeler alınamadı.'));
+      return null;
     }
-    anchor.current = { lat, lng };
+    anchor.current = { lat, lng, r };
     const list = (data ?? []) as Venue[];
+    setLoadError(null);
     setVenues(list);
+    setLoaded(true);
     // Açık 3D sahne, kafenin güncel haliyle (kişi sayısı) sürsün.
     setSceneVenue((cur) => (cur ? (list.find((v) => v.id === cur.id) ?? cur) : cur));
-    setSelectedId((cur) => (cur && list.some((v) => v.id === cur) ? cur : (list[0]?.id ?? null)));
+    return list;
   }, []);
+
+  const refresh = useCallback(() => {
+    const a = anchor.current;
+    const me = coordsRef.current;
+    if (areaRef.current && a) return fetchVenues(a.lat, a.lng, a.r);
+    if (me) return fetchVenues(me.lat, me.lng);
+    return Promise.resolve(null);
+  }, [fetchVenues]);
+
+  // ------------------------------------------------------------ kamera
+
+  const regionRef = useRef<Region | null>(null);
+  const tiltRef = useRef(tilted);
+  tiltRef.current = tilted;
+
+  // Haritayı uçurur. up: hedefin ekran ortasının ne kadar üstünde duracağı (ekran boyunun oranı).
+  const fly = useCallback(
+    (to: LatLng, dLat: number, up = 0.1, ms = 520) => {
+      const pitch = tiltRef.current && dLat < 0.03 ? TILT : 0;
+      const k = pitch ? 1.25 : 1;
+      const center = { latitude: to.lat - dLat * up * k, longitude: to.lng };
+      const span = dLat * M_PER_DEG;
+      mapRef.current?.animateCamera(
+        {
+          center,
+          pitch,
+          heading: 0,
+          altitude: (span / 0.536) * Math.cos((pitch * Math.PI) / 180), // Apple Haritalar
+          zoom: Math.log2((height * 360 * Math.cos((to.lat * Math.PI) / 180)) / (256 * dLat)), // Google Haritalar
+        },
+        { duration: ms },
+      );
+    },
+    [height],
+  );
+
+  const span = () => clamp(regionRef.current?.latitudeDelta ?? 0.008, 0.0045, 0.011);
+
+  const focusVenue = useCallback(
+    (v: Venue) => {
+      setSelectedId(v.id);
+      fly(v, span());
+    },
+    [fly],
+  );
+
+  const recenter = useCallback(() => {
+    const me = coordsRef.current;
+    if (!me) return;
+    tap();
+    fly(me, 0.0075, 0.08, 600);
+    if (areaRef.current) {
+      setArea(false);
+      areaRef.current = false;
+    }
+    fetchVenues(me.lat, me.lng);
+  }, [fetchVenues, fly]);
+
+  const zoom = useCallback(async (factor: number) => {
+    tap();
+    const cam = await mapRef.current?.getCamera().catch(() => null);
+    if (!cam) return;
+    mapRef.current?.animateCamera(
+      {
+        ...cam,
+        ...(cam.altitude ? { altitude: clamp(cam.altitude * factor, 120, 4_000_000) } : {}),
+        ...(cam.zoom ? { zoom: clamp(cam.zoom - Math.log2(factor), 4, 20) } : {}),
+      },
+      { duration: 260 },
+    );
+  }, []);
+
+  const toggleTilt = useCallback(async () => {
+    tap();
+    const next = !tiltRef.current;
+    setTilted(next);
+    const cam = await mapRef.current?.getCamera().catch(() => null);
+    if (cam) mapRef.current?.animateCamera({ ...cam, pitch: next ? TILT : 0, heading: 0 }, { duration: 420 });
+  }, []);
+
+  const onRegion = useCallback((r: Region) => {
+    regionRef.current = r;
+    setRegion(r);
+    const a = anchor.current;
+    if (!a) return;
+    const d = distanceMeters(a.lat, a.lng, r.latitude, r.longitude);
+    setAway(d > Math.max(700, a.r * 0.45) && r.latitudeDelta < 0.25);
+  }, []);
+
+  const searchHere = useCallback(async () => {
+    const r = regionRef.current;
+    if (!r) return;
+    tap();
+    setSearching(true);
+    const list = await fetchVenues(r.latitude, r.longitude, clamp((r.latitudeDelta * M_PER_DEG) / 1.6, 800, 10_000));
+    setSearching(false);
+    if (!list) return;
+    setAway(false);
+    setArea(true);
+    setFilter('all');
+  }, [fetchVenues]);
+
+  // ------------------------------------------------------------ veri akışı
 
   // Konum takibi harita açılınca başlar.
   useEffect(() => {
@@ -258,160 +236,217 @@ export default function MapScreen({ active, onCheckedIn, onOpenVenue, onImmersiv
     });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // İlk konum gelince ve 150 m'den fazla yer değiştirince kafeleri yeniden getir.
+  // İlk konum gelince kafeler getirilir ve harita en yakın kafeler görünecek şekilde açılır;
+  // sonra 150 m'den fazla yer değiştirince yenilenir.
+  const first = useRef(true);
   useEffect(() => {
-    if (!coords) return;
+    if (!coords || areaRef.current) return;
     const a = anchor.current;
-    if (!a || distanceMeters(a.lat, a.lng, coords.lat, coords.lng) > 150) fetchVenues(coords.lat, coords.lng);
-  }, [coords, fetchVenues]);
+    if (a && distanceMeters(a.lat, a.lng, coords.lat, coords.lng) <= 150) return;
+    fetchVenues(coords.lat, coords.lng).then((list) => {
+      if (!list || !first.current) return;
+      first.current = false;
+      if (list.length === 0) return;
+      const me = { ...list[0], lat: coords.lat, lng: coords.lng };
+      const r = regionOf([me, ...list.slice(0, 4)], 2.1);
+      fly({ lat: r.latitude, lng: r.longitude }, clamp(Math.max(r.latitudeDelta, (r.longitudeDelta * height) / width / 1.4), 0.0075, 0.03), 0.06, 900);
+    });
+  }, [coords, fetchVenues]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Check-in / check-out sonrası sayaçlar yenilensin.
   useEffect(() => {
-    const c = coordsRef.current;
-    if (c) fetchVenues(c.lat, c.lng);
-  }, [active?.checkin_id]); // eslint-disable-line react-hooks/exhaustive-deps
+    refresh();
+  }, [active?.checkin_id, refresh]);
 
-  // Canlı kişi sayıları 30 sn'de bir tazelenir.
+  // Canlı kişi sayıları: harita öndeyken 20 sn'de bir, uygulamaya dönünce hemen.
   useEffect(() => {
+    if (!visible) return;
+    if (anchor.current) refresh();
     const t = setInterval(() => {
-      const c = coordsRef.current;
-      if (c) fetchVenues(c.lat, c.lng);
-    }, 30_000);
-    return () => clearInterval(t);
-  }, [fetchVenues]);
+      if (AppState.currentState === 'active') refresh();
+    }, 20_000);
+    const sub = AppState.addEventListener('change', (s) => {
+      if (s === 'active') refresh();
+    });
+    return () => {
+      clearInterval(t);
+      sub.remove();
+    };
+  }, [visible, refresh]);
 
-  const reload = useCallback(async () => {
-    await gps.start();
-    const c = coordsRef.current;
-    if (c) await fetchVenues(c.lat, c.lng);
-  }, [gps, fetchVenues]);
+  // 3D motor, ilk kafeler geldikten ve ekran sakinleştikten sonra arkada hazırlanır (kafe anında açılsın).
+  useEffect(() => {
+    if (!loaded || warm) return;
+    const t = setTimeout(() => setWarm(true), 1200);
+    return () => clearTimeout(t);
+  }, [loaded, warm]);
 
-  const venuesRef = useRef(venues);
-  venuesRef.current = venues;
+  // ------------------------------------------------------------ süzgeç ve seçim
+
+  const withDistance = useMemo(
+    () => (coords ? venues.map((v) => ({ ...v, d: distanceMeters(coords.lat, coords.lng, v.lat, v.lng) })) : []),
+    [venues, coords],
+  );
+  const counts = useMemo<Record<Filter, number>>(
+    () => ({
+      all: withDistance.length,
+      live: withDistance.filter((v) => peopleCount(v) > 0).length,
+      near: withDistance.filter((v) => v.d <= NEAR_M).length,
+      visited: withDistance.filter((v) => (v.my_visits ?? 0) > 0).length,
+    }),
+    [withDistance],
+  );
+  const matches = withDistance
+    .filter((v) => (filter === 'live' ? peopleCount(v) > 0 : filter === 'near' ? v.d <= NEAR_M : filter === 'visited' ? (v.my_visits ?? 0) > 0 : true))
+    .map((v) => v.id)
+    .join(',');
+  // Liste sadece kafeler ya da süzgeç sonucu değişince yenilenir (her GPS ölçümünde değil).
+  const list = useMemo(() => {
+    const keep = new Set(matches.split(','));
+    return venues.filter((v) => keep.has(v.id));
+  }, [venues, matches]);
+
+  const listData = useRef(list);
+  listData.current = list;
   const selectedRef = useRef(selectedId);
   selectedRef.current = selectedId;
 
-  // Kafeyi seçer ve haritayı o kafeye kaydırır (yakınlık seviyesi korunur).
-  const focusVenue = useCallback((v: Venue) => {
-    setSelectedId(v.id);
-    const r = region.current;
-    const dLat = r ? Math.min(r.latitudeDelta, 0.02) : 0.006;
-    const dLng = r ? Math.min(r.longitudeDelta, 0.02) : 0.006;
-    mapRef.current?.animateToRegion({ latitude: v.lat - dLat * 0.18, longitude: v.lng, latitudeDelta: dLat, longitudeDelta: dLng }, 320);
-  }, []);
-
-  const scrollToVenue = useCallback(
-    (id: string) => {
-      const idx = venuesRef.current.findIndex((x) => x.id === id);
-      if (idx >= 0) listRef.current?.scrollToOffset({ offset: idx * STEP, animated: true });
+  // Kart şeridi kodla kaydırılırken aradaki kartlar seçilmesin (pine dokununca işaretler titremesin).
+  const auto = useRef(0);
+  const scrollTo = useCallback(
+    (id: string, animated = true) => {
+      const idx = listData.current.findIndex((x) => x.id === id);
+      if (idx < 0) return;
+      auto.current = Date.now() + (animated ? 900 : 120);
+      listRef.current?.scrollToOffset({ offset: idx * STEP, animated });
     },
     [STEP],
   );
 
-  // Pine dokunma: önce kafeyi seçip konumuna gider; seçili pine tekrar dokunulursa 3D açılır.
-  function onMarkerPress(v: Venue) {
-    tap();
-    if (selectedRef.current === v.id) {
-      openScene(v);
-      return;
+  // Süzgeç değişince ya da seçili kafe listeden çıkınca ilk karta dönülür; yenilemede seçim yerinde kalır.
+  const ids = list.map((v) => v.id).join(',');
+  useEffect(() => {
+    if (list.length === 0) return;
+    const cur = selectedRef.current;
+    if (cur && list.some((v) => v.id === cur)) scrollTo(cur, false);
+    else {
+      setSelectedId(list[0].id);
+      auto.current = Date.now() + 120;
+      listRef.current?.scrollToOffset({ offset: 0, animated: false });
     }
-    scrollToVenue(v.id);
-    focusVenue(v);
-  }
+  }, [ids]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Karta dokunma: seçili değilse haritada konumuna gider; ortadaki (seçili) karta dokununca 3D açılır.
-  // Kaydırma biter bitmez gelen dokunuşlar 3D açmaz (yanlışlıkla açılmasın diye).
+  const onFilter = useCallback(
+    (f: Filter) => {
+      setFilter(f);
+      if (f === 'all') return;
+      const me = coordsRef.current;
+      // Süzülen kafelerin hepsi görünsün.
+      setTimeout(() => {
+        const l = listData.current;
+        if (l.length === 0 || !me) return;
+        const r = regionOf(l.length > 1 ? l : [l[0], { ...l[0], ...me }], 1.9);
+        fly({ lat: r.latitude, lng: r.longitude }, clamp(Math.max(r.latitudeDelta, (r.longitudeDelta * height) / width / 1.4), 0.006, 0.05), 0.06, 700);
+      }, 60);
+    },
+    [fly, height, width],
+  );
+
+  // ------------------------------------------------------------ dokunuşlar
+
+  // Kafenin içini aç: harita kafeye yaklaşır, kart alttan yükselir.
+  const openScene = useCallback(
+    (v: Venue) => {
+      Keyboard.dismiss();
+      setWarm(true);
+      setSelectedId(v.id);
+      fly(v, 0.0042, 0.29, 650);
+      setSceneVenue(v);
+    },
+    [fly],
+  );
+
+  const onMarker = useCallback(
+    (id: string) => {
+      const v = listData.current.find((x) => x.id === id);
+      if (!v) return;
+      tap();
+      if (selectedRef.current === id) {
+        openScene(v);
+        return;
+      }
+      scrollTo(id);
+      focusVenue(v);
+    },
+    [focusVenue, openScene, scrollTo],
+  );
+
+  const onCluster = useCallback(
+    (k: Cluster) => {
+      tap();
+      const r = regionOf(k.venues, 2.4);
+      const d = Math.max(r.latitudeDelta, (r.longitudeDelta * height) / width);
+      // Aynı noktadaki kafeler yakınlaştırınca da ayrışmaz: ilkini seç.
+      if (d <= 0.0023 && (regionRef.current?.latitudeDelta ?? 1) < 0.004) {
+        scrollTo(k.venues[0].id);
+        focusVenue(k.venues[0]);
+        return;
+      }
+      fly({ lat: r.latitude, lng: r.longitude }, d, 0.06, 600);
+    },
+    [fly, focusVenue, height, scrollTo, width],
+  );
+
   const lastScrollAt = useRef(0);
   const onCardSelect = useCallback(
     (id: string) => {
-      const v = venuesRef.current.find((x) => x.id === id);
+      const v = listData.current.find((x) => x.id === id);
       if (!v) return;
       if (selectedRef.current === id) {
-        if (Date.now() - lastScrollAt.current > 450) {
-          tap();
-          openSceneRef.current(v);
-        }
+        // Kaydırma biter bitmez gelen dokunuş içeriyi açmasın.
+        if (Date.now() - lastScrollAt.current < 350) return;
+        tap();
+        openScene(v);
         return;
       }
       tap();
-      scrollToVenue(id);
+      scrollTo(id);
       focusVenue(v);
     },
-    [focusVenue, scrollToVenue],
+    [focusVenue, openScene, scrollTo],
   );
+
+  const indexAt = (e: NativeSyntheticEvent<NativeScrollEvent>) =>
+    clamp(Math.round(e.nativeEvent.contentOffset.x / STEP), 0, Math.max(0, listData.current.length - 1));
+
+  // Parmakla kaydırırken ortadaki kart hemen seçilir; harita kaydırma bitince o kafeye gider.
+  const onScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    if (Date.now() < auto.current) return;
+    lastScrollAt.current = Date.now();
+    const v = listData.current[indexAt(e)];
+    if (v && v.id !== selectedRef.current) {
+      selectedRef.current = v.id;
+      tap();
+      setSelectedId(v.id);
+    }
+  };
+  const onScrollEnd = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    if (Date.now() < auto.current) {
+      auto.current = 0;
+      return;
+    }
+    const v = listData.current[indexAt(e)];
+    if (v) focusVenue(v);
+  };
 
   const openVenueRef = useRef(onOpenVenue);
   openVenueRef.current = onOpenVenue;
-  const onOpenVenueStable = useCallback(() => openVenueRef.current(), []);
-
-  // 3D kart açılınca kafe, haritanın üstte görünen kısmında kalsın.
-  const openScene = useCallback((v: Venue) => {
-    setSelectedId(v.id);
-    const r = region.current;
-    const dLat = r ? Math.min(r.latitudeDelta, 0.02) : 0.006;
-    const dLng = r ? Math.min(r.longitudeDelta, 0.02) : 0.006;
-    mapRef.current?.animateToRegion({ latitude: v.lat - dLat * 0.33, longitude: v.lng, latitudeDelta: dLat, longitudeDelta: dLng }, 320);
-    setSceneVenue(v);
-  }, []);
-
-  const openSceneRef = useRef(openScene);
-  openSceneRef.current = openScene;
-
-  const onCardCheckIn = useCallback((id: string) => {
-    const v = venuesRef.current.find((x) => x.id === id);
-    if (v) checkInRef.current(v);
-  }, []);
-
-  // Kaydırırken ortadaki kart değişince hemen seçilir; harita kaydırma bitince o kafeye gider.
-  const lastIdx = useRef(-1);
-  const onCarouselScroll = useCallback(
-    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      lastScrollAt.current = Date.now();
-      const list = venuesRef.current;
-      const idx = Math.max(0, Math.min(list.length - 1, Math.round(e.nativeEvent.contentOffset.x / STEP)));
-      if (idx === lastIdx.current) return;
-      lastIdx.current = idx;
-      const v = list[idx];
-      if (v && v.id !== selectedRef.current) {
-        tap();
-        setSelectedId(v.id);
-      }
-    },
-    [STEP],
-  );
-
-  const onMomentumEnd = useCallback(
-    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      const list = venuesRef.current;
-      const idx = Math.max(0, Math.min(list.length - 1, Math.round(e.nativeEvent.contentOffset.x / STEP)));
-      const v = list[idx];
-      if (v) focusVenue(v);
-    },
-    [STEP, focusVenue],
-  );
-
-  function recenter() {
-    if (!coords) return;
-    tap();
-    mapRef.current?.animateToRegion(
-      { latitude: coords.lat - 0.0011, longitude: coords.lng, latitudeDelta: 0.006, longitudeDelta: 0.006 },
-      500,
-    );
-  }
-
-  // Yakınlaştır / uzaklaştır: görünen alanı yarıya indirir ya da iki katına çıkarır.
-  function zoom(factor: number) {
-    const r =
-      region.current ??
-      (coords ? { latitude: coords.lat - 0.0011, longitude: coords.lng, latitudeDelta: 0.006, longitudeDelta: 0.006 } : null);
-    if (!r) return;
-    tap();
-    const d = (x: number) => Math.min(60, Math.max(0.0008, x * factor));
-    mapRef.current?.animateToRegion(
-      { latitude: r.latitude, longitude: r.longitude, latitudeDelta: d(r.latitudeDelta), longitudeDelta: d(r.longitudeDelta) },
-      280,
-    );
-  }
+  const openVenue = useCallback(() => openVenueRef.current(), []);
+  const closeScene = useCallback(() => {
+    setSceneVenue(null);
+    const v = listData.current.find((x) => x.id === selectedRef.current);
+    if (v) fly(v, 0.0065, 0.1, 480);
+  }, [fly]);
 
   // Test için: bulunduğun yerin çevresine 10 demo kafe ekler (sunucu eskilerini silip yenilerini koyar).
   async function seedDemo() {
@@ -420,27 +455,25 @@ export default function MapScreen({ active, onCheckedIn, onOpenVenue, onImmersiv
     const { error } = await supabase.rpc('seed_demo_cafes', { p_lat: coords.lat, p_lng: coords.lng });
     setSeeding(false);
     if (error) {
-      Alert.alert(
-        'Demo kafeler eklenemedi',
-        error.message.includes('seed_demo_cafes')
-          ? 'Önce Supabase SQL Editor’de supabase/migrations/006_demo_kafeler.sql dosyasını çalıştır.'
-          : error.message,
-      );
+      warning();
+      Alert.alert('Örnek kafeler eklenemedi', friendly(error));
       return;
     }
     success();
-    anchor.current = null;
+    setArea(false);
+    areaRef.current = false;
     await fetchVenues(coords.lat, coords.lng);
-    mapRef.current?.animateToRegion(
-      { latitude: coords.lat - 0.004, longitude: coords.lng, latitudeDelta: 0.022, longitudeDelta: 0.022 },
-      600,
-    );
+    fly(coords, 0.017, 0.06, 700);
   }
 
   const checkInRef = useRef<(v: Venue) => void>(() => {});
   checkInRef.current = (v: Venue) => {
     checkIn(v);
   };
+  const onCardCheckIn = useCallback((id: string) => {
+    const v = listData.current.find((x) => x.id === id);
+    if (v) checkInRef.current(v);
+  }, []);
 
   async function checkIn(v: Venue) {
     // Check-in anında taze ve yeterince doğru bir GPS ölçümü alınır; sunucu mesafeyi kendisi tekrar doğrular.
@@ -479,7 +512,6 @@ export default function MapScreen({ active, onCheckedIn, onOpenVenue, onImmersiv
     if (!problem) {
       return (
         <View style={styles.center}>
-          <Backdrop />
           <ActivityIndicator size="large" color={c.accent} />
           <Text style={[styles.centerText, { marginTop: 16 }]}>Konumun alınıyor…</Text>
         </View>
@@ -507,7 +539,6 @@ export default function MapScreen({ active, onCheckedIn, onOpenVenue, onImmersiv
               };
     return (
       <View style={styles.center}>
-        <Backdrop />
         <FadeIn scale={0.9} y={20}>
           <View style={styles.bigIconWrap}>
             <LinearGradient colors={c.gradient} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={styles.bigIcon}>
@@ -539,136 +570,148 @@ export default function MapScreen({ active, onCheckedIn, onOpenVenue, onImmersiv
   }
 
   const accuracy = gps.fix?.accuracy ?? 999;
-
-  const startRegion = {
-    latitude: coords.lat - 0.0011,
-    longitude: coords.lng,
-    latitudeDelta: 0.006,
-    longitudeDelta: 0.006,
-  };
+  const items = clusterVenues(list, region, width, height, [selectedId, active?.venue_id]);
+  const showLabels = (region?.latitudeDelta ?? 1) < 0.0085;
+  const ringed = venues.find((v) => v.id === selectedId) ?? null;
+  const topY = insets.top + 6;
+  const dist = (v: Venue) => distanceMeters(coords.lat, coords.lng, v.lat, v.lng);
 
   return (
     <View style={styles.container}>
       <MapView
         ref={mapRef}
         style={StyleSheet.absoluteFill}
-        initialRegion={startRegion}
-        onRegionChangeComplete={(r) => {
-          region.current = r;
-        }}
-        zoomEnabled
-        scrollEnabled
+        initialRegion={{ latitude: coords.lat - 0.0008, longitude: coords.lng, latitudeDelta: 0.012, longitudeDelta: 0.006 }}
+        onRegionChangeComplete={onRegion}
+        onPress={() => Keyboard.dismiss()}
         rotateEnabled={false}
         showsUserLocation
+        userLocationAnnotationTitle=""
         showsPointsOfInterests={false}
-        showsBuildings={false}
+        showsBuildings
         showsCompass={false}
         showsMyLocationButton={false}
-        pitchEnabled={false}
+        toolbarEnabled={false}
+        moveOnMarkerPress={false}
         userInterfaceStyle={c.scheme}
+        customMapStyle={Platform.OS === 'android' ? (c.scheme === 'dark' ? darkMap : lightMap) : undefined}
         mapType={Platform.OS === 'ios' ? 'mutedStandard' : 'standard'}
+        legalLabelInsets={{ top: 0, left: 14, right: 0, bottom: space + 200 }}
       >
-        {venues.map((v) => (
-          <VenueMarker
-            key={v.id}
-            venue={v}
-            selected={v.id === selectedId}
-            mine={active?.venue_id === v.id}
-            onPress={() => onMarkerPress(v)}
+        {/* Seçili kafenin check-in alanı */}
+        {ringed ? (
+          <Circle
+            key={ringed.id}
+            center={{ latitude: ringed.lat, longitude: ringed.lng }}
+            radius={ringed.radius_m}
+            strokeWidth={1.5}
+            strokeColor={c.scheme === 'dark' ? 'rgba(120,152,255,0.65)' : 'rgba(47,91,234,0.55)'}
+            fillColor={c.scheme === 'dark' ? 'rgba(61,107,255,0.14)' : 'rgba(47,91,234,0.10)'}
           />
-        ))}
+        ) : null}
+        {items.map((it) =>
+          it.type === 'venue' ? (
+            <VenueMarker
+              key={it.venue.id}
+              venue={it.venue}
+              selected={it.venue.id === selectedId}
+              here={active?.venue_id === it.venue.id}
+              label={showLabels}
+              onPress={onMarker}
+            />
+          ) : (
+            <ClusterMarker key={`g:${it.cluster.key}`} cluster={it.cluster} onPress={onCluster} />
+          ),
+        )}
       </MapView>
 
-      {/* Üst çubuk */}
-      <FadeIn y={-16} delay={150} style={[styles.topBar, { top: insets.top + 8 }]}>
-        <BellButton count={notifCount} onPress={onOpenNotifications} />
-        <View style={styles.topButtons}>
-          {isAdmin ? (
-            <Pressable
-              style={styles.roundBtn}
-              onPress={() => {
-                tap();
-                setAdding(true);
-              }}
-              hitSlop={6}
-            >
-              <Ionicons name="add" size={22} color={c.text} />
+      {/* Üst: arama, bildirim, süzgeçler */}
+      <FadeIn y={-16} delay={120} style={[styles.top, { top: topY }]}>
+        <MapSearch
+          venues={withDistance}
+          filter={filter}
+          counts={counts}
+          onFilter={onFilter}
+          onPick={(v) => {
+            setFilter('all');
+            setSelectedId(v.id);
+            setTimeout(() => scrollTo(v.id), 80);
+            focusVenue(v);
+          }}
+          notifCount={notifCount}
+          onOpenNotifications={onOpenNotifications}
+        />
+      </FadeIn>
+
+      {/* Orta üst: check-in durumu, bölgede ara */}
+      <View style={[styles.pills, { top: topY + 104 }]} pointerEvents="box-none">
+        {active ? (
+          <FadeIn y={-10} scale={0.95}>
+            <Pressable style={[styles.pill, { borderColor: c.success }]} onPress={onOpenVenue} accessibilityRole="button">
+              <View style={styles.liveDot} />
+              <Text style={styles.pillText} numberOfLines={1}>
+                {venueTitle(active.venue_name)}
+              </Text>
+              <Ionicons name="chevron-forward" size={15} color={c.text} />
             </Pressable>
-          ) : null}
+          </FadeIn>
+        ) : null}
+        {(away || searching) && !sceneVenue ? (
+          <FadeIn y={-10} scale={0.95}>
+            <Pressable style={[styles.pill, styles.pillBlue]} onPress={searchHere} disabled={searching} accessibilityRole="button">
+              {searching ? <ActivityIndicator size="small" color="#fff" /> : <Ionicons name="search" size={15} color="#fff" />}
+              <Text style={[styles.pillText, { color: '#fff' }]}>{searching ? 'Aranıyor' : 'Bu bölgede ara'}</Text>
+            </Pressable>
+          </FadeIn>
+        ) : null}
+      </View>
+
+      {/* Sağ: harita düğmeleri */}
+      <View style={[styles.controls, { top: topY + 104 }]}>
+        {isAdmin ? (
           <Pressable
             style={styles.roundBtn}
             onPress={() => {
               tap();
-              reload();
+              setAdding(true);
             }}
-            hitSlop={6}
+            hitSlop={4}
+            accessibilityLabel="Kafe ekle"
           >
-            <Ionicons name="refresh" size={19} color={c.text} />
+            <Ionicons name="add-circle-outline" size={22} color={c.text} />
           </Pressable>
-          <Pressable style={styles.roundBtn} onPress={recenter} hitSlop={6}>
-            <Ionicons name="navigate" size={19} color={c.text} />
+        ) : null}
+        <Pressable style={styles.roundBtn} onPress={toggleTilt} hitSlop={4} accessibilityRole="button" accessibilityLabel={tilted ? 'Düz harita' : '3D harita'}>
+          <Text style={styles.tiltText}>{tilted ? '2D' : '3D'}</Text>
+        </Pressable>
+        <View style={styles.zoomWrap}>
+          <Pressable style={styles.zoomBtn} onPress={() => zoom(0.5)} hitSlop={4} accessibilityLabel="Yakınlaştır">
+            <Ionicons name="add" size={22} color={c.text} />
+          </Pressable>
+          <View style={styles.zoomSep} />
+          <Pressable style={styles.zoomBtn} onPress={() => zoom(2)} hitSlop={4} accessibilityLabel="Uzaklaştır">
+            <Ionicons name="remove" size={22} color={c.text} />
           </Pressable>
         </View>
-      </FadeIn>
-
-      {/* Şu an bir mekandaysan */}
-      {active ? (
-        <FadeIn y={-10} scale={0.95} style={[styles.liveWrap, { top: insets.top + 64 }]}>
-          <Pressable style={styles.livePill} onPress={onOpenVenue}>
-            <View style={styles.liveDot} />
-            <Text style={styles.liveText} numberOfLines={1}>
-              {venueTitle(active.venue_name)} · Buradasın
-            </Text>
-            <Ionicons name="chevron-forward" size={16} color={c.text} />
-          </Pressable>
-        </FadeIn>
-      ) : null}
-
-      {/* Yakınlaştırma (iki parmakla da büyütüp küçültülebilir) */}
-      <View style={[styles.zoomWrap, { top: insets.top + (active ? 116 : 64) }]}>
-        <Pressable style={styles.zoomBtn} onPress={() => zoom(0.5)} hitSlop={4}>
-          <Ionicons name="add" size={22} color={c.text} />
-        </Pressable>
-        <View style={styles.zoomSep} />
-        <Pressable style={styles.zoomBtn} onPress={() => zoom(2)} hitSlop={4}>
-          <Ionicons name="remove" size={22} color={c.text} />
+        <Pressable style={styles.roundBtn} onPress={recenter} hitSlop={4} accessibilityRole="button" accessibilityLabel="Konumuma git">
+          <Ionicons name={area ? 'navigate' : 'navigate-outline'} size={19} color={area ? c.accentLight : c.text} />
         </Pressable>
       </View>
 
-      {/* Alt: mekan kartları */}
-      <FadeIn y={40} delay={250} duration={520} style={[styles.carouselWrap, { bottom: space + 4 }]}>
-        {venues.length === 0 ? (
-          <View style={[styles.card, { width: width - 32, marginLeft: 16 }]}>
-            <Text style={styles.cardName}>Yakında kayıtlı kafe yok</Text>
-            <Text style={styles.cardMeta}>
-              2,5 km içinde henüz kafe eklenmemiş. Kafeler eklendikçe burada ve haritada görünür.
-            </Text>
-            {isAdmin ? (
-              <AnimatedButton
-                title="Bulunduğum yere kafe ekle"
-                icon="add-circle"
-                onPress={() => setAdding(true)}
-                style={{ marginTop: 14 }}
-              />
-            ) : (
-              <AnimatedButton title="Yenile" variant="soft" icon="refresh" onPress={reload} style={{ marginTop: 14 }} />
-            )}
-            {canDemo ? (
-              <AnimatedButton
-                title="Yakınıma örnek kafeler ekle"
-                icon="cafe"
-                variant="ghost"
-                onPress={seedDemo}
-                loading={seeding}
-                delay={120}
-                style={{ marginTop: 10 }}
-              />
-            ) : null}
+      {/* Alt: kafe kartları */}
+      <FadeIn y={40} delay={220} duration={520} style={[styles.carousel, { bottom: space + 2 }]}>
+        {!loaded && !loadError ? (
+          <VenueCardSkeleton width={CARD_W} />
+        ) : !loaded && loadError ? (
+          <View style={styles.note}>
+            <Text style={styles.noteTitle}>Kafeler yüklenemedi</Text>
+            <Text style={styles.noteText}>{loadError}</Text>
+            <AnimatedButton title="Tekrar dene" icon="refresh" variant="soft" compact noEnter onPress={() => refresh()} style={{ marginTop: 12 }} />
           </View>
-        ) : (
+        ) : list.length > 0 ? (
           <FlatList
             ref={listRef}
-            data={venues}
+            data={list}
             horizontal
             keyExtractor={(v) => v.id}
             showsHorizontalScrollIndicator={false}
@@ -676,64 +719,95 @@ export default function MapScreen({ active, onCheckedIn, onOpenVenue, onImmersiv
             snapToAlignment="start"
             decelerationRate="fast"
             disableIntervalMomentum
-            onScroll={onCarouselScroll}
+            onScrollBeginDrag={() => {
+              auto.current = 0;
+            }}
+            onScroll={onScroll}
             scrollEventThrottle={32}
-            onMomentumScrollEnd={onMomentumEnd}
+            onMomentumScrollEnd={onScrollEnd}
             initialNumToRender={3}
             windowSize={5}
             maxToRenderPerBatch={3}
-            removeClippedSubviews
             getItemLayout={(_, index) => ({ length: STEP, offset: STEP * index, index })}
-            contentContainerStyle={{ paddingLeft: 16, paddingRight: width - CARD_W - 16, paddingVertical: 8 }}
+            contentContainerStyle={{ paddingLeft: 16, paddingRight: Math.max(16, width - CARD_W - 16), paddingVertical: 10 }}
             renderItem={({ item }) => (
               <VenueCard
                 venue={item}
                 width={CARD_W}
+                gap={GAP}
                 selected={item.id === selectedId}
                 here={active?.venue_id === item.id}
                 busy={busyVenue === item.id}
-                distance={distanceMeters(coords.lat, coords.lng, item.lat, item.lng)}
-                accuracy={accuracy}
+                distance={Math.round(dist(item) / 5) * 5}
+                accuracy={Math.round(accuracy)}
                 onSelect={onCardSelect}
                 onCheckIn={onCardCheckIn}
-                onOpenVenue={onOpenVenueStable}
+                onOpenVenue={openVenue}
               />
             )}
           />
+        ) : (
+          <View style={styles.note}>
+            <Text style={styles.noteTitle}>
+              {venues.length > 0 ? 'Bu süzgeçte kafe yok' : area ? 'Bu bölgede kafe yok' : 'Yakında kayıtlı kafe yok'}
+            </Text>
+            <Text style={styles.noteText}>
+              {venues.length > 0
+                ? 'Süzgeci kaldırınca yakındaki bütün kafeler görünür.'
+                : area
+                  ? 'Haritayı başka bir yere kaydırıp yeniden arayabilirsin.'
+                  : 'Çevrende henüz kafe eklenmemiş. Haritayı kaydırıp başka bir bölgede arayabilirsin.'}
+            </Text>
+            {venues.length > 0 ? (
+              <AnimatedButton title="Tüm kafeleri göster" variant="soft" compact noEnter onPress={() => setFilter('all')} style={{ marginTop: 12 }} />
+            ) : area ? (
+              <AnimatedButton title="Konumuma dön" icon="navigate" variant="soft" compact noEnter onPress={recenter} style={{ marginTop: 12 }} />
+            ) : isAdmin ? (
+              <AnimatedButton title="Bulunduğum yere kafe ekle" icon="add-circle" compact noEnter onPress={() => setAdding(true)} style={{ marginTop: 12 }} />
+            ) : null}
+            {canDemo && venues.length === 0 ? (
+              <AnimatedButton title="Yakınıma örnek kafeler ekle" icon="cafe" variant="ghost" compact noEnter onPress={seedDemo} loading={seeding} style={{ marginTop: 10 }} />
+            ) : null}
+          </View>
         )}
       </FadeIn>
 
-      <CafeScene
-        venue={sceneVenue}
-        distance={sceneVenue ? distanceMeters(coords.lat, coords.lng, sceneVenue.lat, sceneVenue.lng) : 0}
-        canCheckIn={
-          !!sceneVenue &&
-          distanceMeters(coords.lat, coords.lng, sceneVenue.lat, sceneVenue.lng) - Math.min(accuracy, 25) <= sceneVenue.radius_m
-        }
-        here={!!sceneVenue && active?.venue_id === sceneVenue.id}
-        busy={!!sceneVenue && busyVenue === sceneVenue.id}
-        onClose={() => setSceneVenue(null)}
-        onCheckIn={() => {
-          if (sceneVenue) checkIn(sceneVenue);
-        }}
-        onOpenVenue={() => {
-          setSceneVenue(null);
-          onOpenVenue();
-        }}
-      />
+      {warm ? (
+        <CafeScene
+          venue={sceneVenue}
+          visible={visible}
+          distance={sceneVenue ? dist(sceneVenue) : 0}
+          accuracy={accuracy}
+          here={!!sceneVenue && active?.venue_id === sceneVenue.id}
+          busy={!!sceneVenue && busyVenue === sceneVenue.id}
+          onClose={closeScene}
+          onCheckIn={() => {
+            if (sceneVenue) checkIn(sceneVenue);
+          }}
+          onOpenVenue={() => {
+            setSceneVenue(null);
+            onOpenVenue();
+          }}
+        />
+      ) : null}
 
-      <AddVenueModal
-        visible={adding}
-        coords={coords}
-        onClose={() => setAdding(false)}
-        onAdded={() => fetchVenues(coords.lat, coords.lng)}
-      />
+      <AddVenueModal visible={adding} coords={coords} onClose={() => setAdding(false)} onAdded={() => fetchVenues(coords.lat, coords.lng)} />
     </View>
   );
 }
 
-const makeStyles = (c: Palette) =>
-  StyleSheet.create({
+const makeStyles = (c: Palette) => {
+  const float = {
+    backgroundColor: c.glass,
+    borderWidth: 1,
+    borderColor: c.border,
+    shadowColor: c.shadow,
+    shadowOpacity: c.shadowOpacity * 0.6,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 5,
+  } as const;
+  return StyleSheet.create({
     container: { flex: 1, backgroundColor: c.bg },
     center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 28, backgroundColor: c.bg },
     bigIconWrap: {
@@ -748,132 +822,23 @@ const makeStyles = (c: Palette) =>
     centerTitle: { color: c.text, fontSize: 24, fontWeight: '800', textAlign: 'center', letterSpacing: -0.4 },
     centerText: { color: c.muted, fontSize: 15, lineHeight: 22, textAlign: 'center', marginTop: 8 },
 
-    // pin
-    markerWrap: { alignItems: 'center', width: 60, height: 62 },
-    pin: {
-      width: 44,
-      height: 44,
-      borderRadius: 22,
-      backgroundColor: c.card,
-      borderWidth: 2.5,
-      borderColor: c.border,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    pinSelected: { borderColor: c.accent, backgroundColor: c.card2 },
-    pinMine: { borderColor: c.success },
-    pinBadge: {
-      position: 'absolute',
-      top: -6,
-      right: -8,
-      minWidth: 20,
-      height: 20,
-      borderRadius: 10,
-      paddingHorizontal: 5,
-      backgroundColor: c.pink,
-      alignItems: 'center',
-      justifyContent: 'center',
-      borderWidth: 2,
-      borderColor: c.card,
-    },
-    pinBadgeText: { color: '#fff', fontSize: 11, fontWeight: '800' },
-    pinTail: {
-      width: 10,
-      height: 10,
-      marginTop: -6,
-      backgroundColor: c.border,
-      transform: [{ rotate: '45deg' }],
-    },
-    pinTailSelected: { backgroundColor: c.accent },
-    pinTailMine: { backgroundColor: c.success },
+    top: { position: 'absolute', left: 0, right: 0, zIndex: 5 },
+    pills: { position: 'absolute', left: 70, right: 70, alignItems: 'center', gap: 8 },
+    pill: { ...float, height: 40, borderRadius: 20, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 15, maxWidth: '100%' },
+    pillBlue: { backgroundColor: c.scheme === 'dark' ? '#2B50CC' : '#0B1F4B', borderColor: 'transparent' },
+    pillText: { color: c.text, fontWeight: '700', fontSize: 14, flexShrink: 1 },
+    liveDot: { width: 9, height: 9, borderRadius: 5, backgroundColor: c.success },
 
-    // üst
-    topBar: {
-      position: 'absolute',
-      left: 16,
-      right: 16,
-      flexDirection: 'row',
-      justifyContent: 'space-between',
-      alignItems: 'center',
-    },
-    topButtons: { flexDirection: 'row' },
-    roundBtn: {
-      width: 42,
-      height: 42,
-      borderRadius: 21,
-      backgroundColor: c.glass,
-      borderWidth: 1,
-      borderColor: c.border,
-      alignItems: 'center',
-      justifyContent: 'center',
-      marginLeft: 8,
-      shadowColor: c.shadow,
-      shadowOpacity: c.shadowOpacity * 0.6,
-      shadowRadius: 10,
-      shadowOffset: { width: 0, height: 4 },
-    },
-    liveWrap: { position: 'absolute', left: 0, right: 0, alignItems: 'center' },
-    livePill: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      backgroundColor: c.glass,
-      borderRadius: 22,
-      paddingVertical: 9,
-      paddingHorizontal: 14,
-      borderWidth: 1,
-      borderColor: c.success,
-      maxWidth: '80%',
-    },
-    liveDot: { width: 9, height: 9, borderRadius: 5, backgroundColor: c.success, marginRight: 8 },
-    liveText: { color: c.text, fontWeight: '700', fontSize: 14, marginRight: 6, flexShrink: 1 },
+    controls: { position: 'absolute', right: 16, alignItems: 'center', gap: 10 },
+    roundBtn: { ...float, width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center' },
+    tiltText: { color: c.text, fontSize: 14, fontWeight: '800' },
+    zoomWrap: { ...float, width: 44, borderRadius: 22 },
+    zoomBtn: { height: 44, alignItems: 'center', justifyContent: 'center' },
+    zoomSep: { height: StyleSheet.hairlineWidth, backgroundColor: c.border, marginHorizontal: 9 },
 
-    // alt kartlar
-    carouselWrap: { position: 'absolute', left: 0, right: 0 },
-    card: {
-      backgroundColor: c.glass,
-      borderRadius: 26,
-      padding: 14,
-      borderWidth: 1.5,
-      borderColor: c.border,
-      shadowColor: c.shadow,
-      shadowOpacity: c.shadowOpacity,
-      shadowRadius: 16,
-      shadowOffset: { width: 0, height: 8 },
-      elevation: 8,
-    },
-    cardSelected: { borderColor: c.accent },
-    cardTop: { flexDirection: 'row', alignItems: 'center' },
-    emojiTile: {
-      width: 48,
-      height: 48,
-      borderRadius: 16,
-      backgroundColor: c.card2,
-      alignItems: 'center',
-      justifyContent: 'center',
-      marginRight: 12,
-    },
-    cardName: { color: c.text, fontSize: 18, fontWeight: '800', letterSpacing: -0.3 },
-    cardMeta: { color: c.muted, fontSize: 13, marginTop: 3, lineHeight: 19 },
-    liveRow: { flexDirection: 'row', alignItems: 'center', marginTop: 10, marginBottom: 10 },
-    dot: { width: 8, height: 8, borderRadius: 4, marginRight: 8 },
-    liveCount: { color: c.text, fontSize: 14, fontWeight: '600', flex: 1 },
-    nameRow: { flexDirection: 'row', alignItems: 'center' },
-    demoTag: { marginLeft: 8, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, backgroundColor: c.accentSoft },
-    demoTagText: { color: c.accentLight, fontSize: 10, fontWeight: '800', letterSpacing: 0.6 },
-    zoomWrap: {
-      position: 'absolute',
-      right: 16,
-      width: 44,
-      borderRadius: 22,
-      backgroundColor: c.glass,
-      borderWidth: 1,
-      borderColor: c.border,
-      overflow: 'hidden',
-      shadowColor: c.shadow,
-      shadowOpacity: c.shadowOpacity * 0.6,
-      shadowRadius: 10,
-      shadowOffset: { width: 0, height: 4 },
-    },
-    zoomBtn: { height: 46, alignItems: 'center', justifyContent: 'center' },
-    zoomSep: { height: StyleSheet.hairlineWidth, backgroundColor: c.border, marginHorizontal: 8 },
+    carousel: { position: 'absolute', left: 0, right: 0 },
+    note: { ...float, marginHorizontal: 16, marginBottom: 10, borderRadius: 24, padding: 16 },
+    noteTitle: { color: c.text, fontSize: 17.5, fontWeight: '800', letterSpacing: -0.3 },
+    noteText: { color: c.muted, fontSize: 14, lineHeight: 20, marginTop: 4 },
   });
+};

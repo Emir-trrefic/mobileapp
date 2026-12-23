@@ -4,7 +4,7 @@ Başka bir sohbette kaldığın yerden devam etmek için. Güncel kod: GitHub `E
 
 ## 1. Proje
 
-Mekan odaklı tanışma uygulaması (adı henüz belli değil; `lib/theme.ts` içindeki `BRAND` boş, karar verilince oraya yazılacak) (React Native, Expo SDK 57, TypeScript; arka uç Supabase: Auth, Postgres + PostGIS, Storage).
+Mekan odaklı tanışma uygulaması (adı **rast**; `lib/theme.ts` > `BRAND`) (React Native, Expo SDK 58, TypeScript; arka uç Supabase: Auth, Postgres + PostGIS, Storage).
 
 Akış:
 - Sadece **kafeler** mekandır.
@@ -29,7 +29,7 @@ Akış:
 
 - `App.tsx`: kök. Oturum, profil, aktif check-in, 8 sn'de bir `my_connections` yoklaması, sekmeler, kafe ekranı katmanı, `ErrorBoundary`.
 - `screens/`: Welcome, Auth, Onboarding (6 adım: ad, yaş, ilgi alanı, iletişim, meslek/bio, fotoğraf), Map, Venue, Messages, Profile (Hesap), EditProfile.
-- `components/`: TabBar, PersonCard, PersonSheet, AddVenueModal, Avatar, ProfileView, AnimatedButton, AnimatedInput, Transition (FadeIn, Pane), Backdrop (artık boş), ErrorBoundary.
+- `components/`: TabBar, PersonCard, PersonSheet, AddVenueModal, Avatar, ProfileView, AnimatedButton, AnimatedInput, Transition (FadeIn, Pane), ErrorBoundary, MapSearch, MapMarkers, VenueCard, CafeScene, Cafe3D.
 - `lib/`: `theme.ts` (renk paleti, `useColors`, `useStyles`, tema tercihi), `location.tsx` (GPS), `contact.ts`, `profile.ts`, `venue.ts`, `types.ts`, `layout.ts`, `haptics.ts`, `supabase.ts`.
 - `supabase/schema.sql` + `supabase/migrations/002..005`.
 - `docs/DEVIR_NOTU.md`: bu dosya.
@@ -102,7 +102,7 @@ Sürüm 0.10:
 
 Sürüm 0.11:
 - Haritada kafeye (pin ya da kart) dokununca o kafenin 3D hali açılır (`components/CafeScene.tsx`).
-  3D sahne WebView içinde three.js ile çizilir (`lib/cafe3dHtml.ts`; three.js jsdelivr'dan, sürüm sabit 0.180.0).
+  3D sahne WebView içinde three.js ile çizilir (1.1.0'dan beri motor uygulamanın içinde, bkz. Sürüm 1.1.0).
   Neden WebView: expo-gl ile three.js çiziyordu ama görüntü iOS'ta ekrana gelmiyordu; tarayıcı WebGL'i sorunsuz ve gölgeler, glTF yükleme hazır.
 - Sahne: Bruno Simon tarzı oyuncak diorama. Kamera yukarıdan süzülerek gelir, mobilyalar zıplayarak düşer, kişiler sırayla belirir.
   Sürükle: çevir · İki parmak: yakınlaştır · Karaktere dokun: zıplar. Dokunulmazsa sahne yavaşça salınır.
@@ -194,3 +194,14 @@ Sürüm 1.0.0 (yayın hazırlığı, adımlar docs/YAYIN.md):
 - web/: gizlilik, koşullar, destek, hesap silme sayfaları (`npm run web`, lib/legal.ts'ten üretilir).
 - Doğrulama: expo-doctor 21/21, expo prebuild ve iOS+Android yayın paketi hatasız; yayın paketinde hızlı giriş yok.
 
+Sürüm 1.1.0 (harita ve 3D baştan):
+- **3D motoru uygulamanın içinde.** Kaynak `scene3d/` (textures, kit, furniture, people, cafe, main), `npm run build:3d` ile `lib/cafe3dBundle.ts` dosyasına paketlenir (elle düzenlenmez). İnternetten three.js indirilmez. `scene3d/` değişince build:3d'yi çalıştırıp iki dosyayı birlikte commit'le.
+- Tek sayfa: `components/Cafe3D.tsx` WebView'ı bir kez açar; kafe değişince `rast.open`, kişi sayısı değişince `rast.update` çağrılır (sayfa yenilenmez). Görünmüyorken çizim durur; dokunulmuyorsa 30 kare/sn; yavaş telefonda çözünürlük kendiliğinden düşer.
+- Dört stil gerçekten farklı: klasik (lambri, Thonet sandalye, mermer masa), modern (terrazzo tezgâh, çıta, küre lamba), bohem (kemerli pencere, kilim, hasır lamba), endüstriyel (tuğla duvar, metal sandalye, havalandırma borusu). Tabelada kafenin adı yazar. Işık telefonun saatine göre gündüz / gün batımı / gece; sağ üstteki düğmeyle değişir. Veritabanı profili (008) aynı, SQL gerekmez.
+- Menü tahtaları ve karakterler örnektir, gerçek kafeyi / kişileri temsil etmez; fiyat yazılmaz.
+- Kafe kartı (`CafeScene`): yukarı çekince tam ekran, aşağı çekince kapanır. Doluluk, yürüme süresi, kaç kez geldiğin; uzaktaysan yol tarifi. Kafe ekranında (check-in sonrası) da canlı 3D görünüm var.
+- **Harita:** arama, süzgeçler (Şu an dolu, Yürüme mesafesi = 800 m, Gittiklerim), "Bu bölgede ara" (venues_nearby harita merkeziyle çağrılır, en çok 10 km), yakın kafeleri gruplama (`lib/cluster.ts`), eğik 3D harita (2D/3D düğmesi), seçili kafenin check-in alanı, kafe adları, kişi varsa nabız halkası, kafenin kendi renginde bina.
+- Düzeltilen hatalar: iPhone'da pinler gerçek yerinden ~30 pt kayıktı (Apple Haritalar `anchor` değil `centerOffset` kullanır); pine dokununca aradaki kartlar tek tek seçilip titriyordu; kafeler gelmeden "kafe yok", mesajlar gelmeden "mesaj yok" yazıyordu; bağlantı hatasında art arda uyarı penceresi açılıyordu; harita arka plandayken de sorgu atıyordu.
+- `react-native-safe-area-context` eklendi: çentik ve Android gezinme çubuğu boşlukları telefondan okunur. Codespace'te `npm install` gerekli.
+- `app.config.js`: Android harita anahtarı `GOOGLE_MAPS_ANDROID_KEY` ortam değişkeninden okunur (docs/YAYIN.md).
+- Doğrulama: tsc temiz, iOS ve Android yayın paketi derleniyor, arayüz tarayıcıda örnek verilerle denendi. Telefonda denenecek: Apple Haritalar'da eğik kamera, pin animasyonları, kart sürükleme, 3D akıcılığı.

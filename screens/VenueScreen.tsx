@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Animated,
@@ -12,13 +12,14 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import Avatar from '../components/Avatar';
-import Backdrop from '../components/Backdrop';
+import Cafe3D from '../components/Cafe3D';
 import PersonCard from '../components/PersonCard';
 import PersonSheet from '../components/PersonSheet';
 import RequestCard from '../components/RequestCard';
 import RequestSheet from '../components/RequestSheet';
 import { FadeIn } from '../components/Transition';
+import { CAFE_BG, moodNow } from '../lib/cafe3dHtml';
+import { normalizeLayout } from '../lib/cafeLayout';
 import { peerKey, seal } from '../lib/e2ee';
 import type { MyKeys } from '../lib/e2ee';
 import { friendly } from '../lib/errors';
@@ -27,7 +28,7 @@ import { useInsets } from '../lib/layout';
 import { supabase } from '../lib/supabase';
 import { useColors, useStyles } from '../lib/theme';
 import type { Palette } from '../lib/theme';
-import type { ActiveCheckin, Connection, Person } from '../lib/types';
+import type { ActiveCheckin, Connection, Person, Venue } from '../lib/types';
 import { fmtRemaining, venueTitle } from '../lib/venue';
 
 type Props = {
@@ -107,6 +108,30 @@ export default function VenueScreen({ active, userId, myInterests, incoming, key
     const t = setInterval(refresh, POLL_MS);
     return () => clearInterval(t);
   }, [active?.venue_id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Üstteki 3D görünüm için kafenin profili (yerleşim, renkler, varsa kendi modeli).
+  const [venue, setVenue] = useState<Venue | null>(null);
+  const [mood] = useState(moodNow);
+  useEffect(() => {
+    setVenue(null);
+    if (!active) return;
+    let alive = true;
+    supabase.rpc('venues_nearby', { p_lat: active.lat, p_lng: active.lng, p_max_m: 200 }).then(({ data }) => {
+      if (alive) setVenue(((data ?? []) as Venue[]).find((v) => v.id === active.venue_id) ?? null);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [active?.venue_id]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Sahnede ben + listedeki kişiler kadar örnek karakter oturur.
+  const seated = people.length + 1;
+  const cafe = useMemo(
+    () =>
+      venue && loaded
+        ? { id: venue.id, name: venueTitle(venue.name), people: seated, layout: normalizeLayout(venue.layout, venue.id), modelUrl: venue.model_url }
+        : null,
+    [venue, loaded, seated],
+  );
 
   async function onRefresh() {
     setRefreshing(true);
@@ -259,6 +284,10 @@ export default function VenueScreen({ active, userId, myInterests, incoming, key
             </Text>
           </View>
         </View>
+        {/* Kaydırmayı engellemesin diye dokunuş almaz; kendi kendine yavaşça döner */}
+        <View pointerEvents="none" style={styles.scene} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+          <Cafe3D cafe={cafe} mood={mood} style={{ flex: 1 }} />
+        </View>
       </FadeIn>
 
       {incoming.length > 0 ? (
@@ -297,7 +326,6 @@ export default function VenueScreen({ active, userId, myInterests, incoming, key
 
   return (
     <View style={styles.root}>
-      <Backdrop intensity={0.6} />
       <FlatList
         data={people}
         numColumns={2}
@@ -379,18 +407,6 @@ export default function VenueScreen({ active, userId, myInterests, incoming, key
 const makeStyles = (c: Palette) =>
   StyleSheet.create({
     root: { flex: 1, backgroundColor: c.bg },
-    empty: { flex: 1, backgroundColor: c.bg, alignItems: 'center', justifyContent: 'center', padding: 28 },
-    emptyIconWrap: {
-      shadowColor: c.accent,
-      shadowOpacity: 0.45,
-      shadowRadius: 22,
-      shadowOffset: { width: 0, height: 10 },
-      marginBottom: 22,
-      alignSelf: 'center',
-    },
-    emptyIcon: { width: 92, height: 92, borderRadius: 46, alignItems: 'center', justifyContent: 'center' },
-    emptyTitle: { color: c.text, fontSize: 24, fontWeight: '800', textAlign: 'center', letterSpacing: -0.4 },
-    emptyText: { color: c.muted, fontSize: 15, lineHeight: 22, textAlign: 'center', marginTop: 8 },
 
     topRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 },
     backRow: { flexDirection: 'row', alignItems: 'center' },
@@ -405,18 +421,19 @@ const makeStyles = (c: Palette) =>
       justifyContent: 'center',
     },
     backText: { color: c.muted, fontSize: 15, fontWeight: '600', marginLeft: 10 },
-    headerTop: { flexDirection: 'row', alignItems: 'flex-start', marginBottom: 18 },
+    headerTop: { flexDirection: 'row', alignItems: 'flex-start', marginBottom: 14 },
+    scene: { height: 264, borderRadius: 26, borderCurve: 'continuous', overflow: 'hidden', backgroundColor: CAFE_BG, marginBottom: 20 },
     livePill: {
       alignSelf: 'flex-start',
       flexDirection: 'row',
       alignItems: 'center',
+      gap: 5,
       backgroundColor: c.successSoft,
       borderRadius: 14,
       paddingVertical: 5,
       paddingHorizontal: 10,
       marginBottom: 10,
     },
-    liveDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: c.success, marginRight: 7 },
     liveText: { color: c.success, fontSize: 12, fontWeight: '700' },
     title: { color: c.text, fontSize: 32, fontWeight: '800', letterSpacing: -0.8 },
     subtitle: { color: c.muted, fontSize: 15, marginTop: 4 },
@@ -440,26 +457,6 @@ const makeStyles = (c: Palette) =>
       marginBottom: 12,
     },
     requests: { marginBottom: 14 },
-    requestCard: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      backgroundColor: c.card,
-      borderRadius: 22,
-      borderWidth: 1.5,
-      borderColor: c.pink,
-      padding: 12,
-      marginRight: 10,
-      width: 300,
-      shadowColor: c.shadow,
-      shadowOpacity: c.shadowOpacity * 0.5,
-      shadowRadius: 12,
-      shadowOffset: { width: 0, height: 5 },
-    },
-    requestText: { flex: 1, marginHorizontal: 10 },
-    requestName: { color: c.text, fontSize: 16, fontWeight: '800' },
-    requestAge: { fontWeight: '400' },
-    requestSub: { color: c.muted, fontSize: 12, marginTop: 3 },
-    circle: { width: 38, height: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center', marginLeft: 6 },
 
     hint: { color: c.muted, fontSize: 13, marginTop: -6, marginBottom: 12 },
     sent: {

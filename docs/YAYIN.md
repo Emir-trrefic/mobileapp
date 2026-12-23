@@ -23,6 +23,12 @@ eas build --profile production --platform all
 ```
 Aynı iki değişkeni `preview` ve `development` ortamlarına da ekle. Telefonda kendi derlemeni geliştirme modunda denemek için önce `npx expo install expo-dev-client`, eas.json'da development profiline `"developmentClient": true` ekle, sonra `eas build --profile development --platform ios` (Apple hesabı ve cihaz kaydı ister). Not: expo-dev-client kuruluyken `npx expo start` Expo Go yerine geliştirme derlemesi için QR verir; Expo Go ile bakmak için `--go` ekle.
 
+### Android harita anahtarı (zorunlu)
+Android'de harita Google Haritalar ile çizilir ve kendi derlemende anahtar ister; anahtar yoksa harita **boş** görünür (iPhone'da Apple Haritalar kullanılır, gerekmez).
+1. Google Cloud Console > yeni proje > "Maps SDK for Android" aç > API anahtarı oluştur.
+2. Anahtarı kısıtla: Android uygulamaları > paket `com.emirkiraz.rast` + derlemenin SHA-1'i (`eas credentials`), API kısıtı: yalnızca Maps SDK for Android.
+3. `eas env:create --environment production --name GOOGLE_MAPS_ANDROID_KEY --value ANAHTAR --visibility sensitive` (preview için de tekrarla).
+
 ## 4. Supabase (yayın günü)
 1. SQL Editor: `supabase/migrations/014_yayin_hazirligi.sql` (şimdi çalıştırılabilir, test akışını bozmaz).
 2. Yayın günü: `supabase/yayin_oncesi.sql` (demo modunu kapatır; inceleme hesabının e-postasını ekle).

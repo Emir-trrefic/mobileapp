@@ -17,6 +17,7 @@ import type { Palette } from '../lib/theme';
 import type { ChatHead, Connection } from '../lib/types';
 
 type Props = {
+  loaded: boolean; // istekler en az bir kez geldi mi (gelmeden "mesaj yok" denmez)
   connections: Connection[];
   heads: ChatHead[];
   keys: MyKeys | null;
@@ -45,7 +46,7 @@ function noteOf(x: Connection, keys: MyKeys | null): string | null {
   return open({ box: x.note_box, nonce: x.note_nonce, sender_key: x.note_sender_key, recipient_key: x.note_recipient_key }, keys);
 }
 
-export default function MessagesScreen({ connections, heads, keys, onChanged, onOpenChat, notifCount, onOpenNotifications }: Props) {
+export default function MessagesScreen({ loaded, connections, heads, keys, onChanged, onOpenChat, notifCount, onOpenNotifications }: Props) {
   const c = useColors();
   const styles = useStyles(makeStyles);
   const insets = useInsets();
@@ -74,25 +75,18 @@ export default function MessagesScreen({ connections, heads, keys, onChanged, on
   }
 
   async function respond(x: Connection, accept: boolean) {
-    const doIt = async () => {
-      setBusyId(x.request_id);
-      const { error } = await supabase.rpc('respond_meet_request', { p_request: x.request_id, p_accept: accept });
-      setBusyId(null);
-      if (error) {
-        warning();
-        Alert.alert('Yanıtlanamadı', friendly(error));
-        return;
-      }
-      if (accept) success();
-      else tap();
-      await onChanged();
-      if (accept) onOpenChat({ ...x, status: 'accepted', responded_at: new Date().toISOString() });
-    };
-    if (accept) {
-      doIt();
-    } else {
-      doIt();
+    setBusyId(x.request_id);
+    const { error } = await supabase.rpc('respond_meet_request', { p_request: x.request_id, p_accept: accept });
+    setBusyId(null);
+    if (error) {
+      warning();
+      Alert.alert('Yanıtlanamadı', friendly(error));
+      return;
     }
+    if (accept) success();
+    else tap();
+    await onChanged();
+    if (accept) onOpenChat({ ...x, status: 'accepted', responded_at: new Date().toISOString() });
   }
 
   function cancel(x: Connection) {
@@ -173,7 +167,19 @@ export default function MessagesScreen({ connections, heads, keys, onChanged, on
           </FadeIn>
         ) : null}
 
-        {empty ? (
+        {!loaded ? (
+          <View style={{ paddingHorizontal: 16, paddingTop: 10 }} accessibilityLabel="Mesajlar yükleniyor">
+            {[0, 1, 2, 3].map((i) => (
+              <View key={i} style={[styles.bone, { opacity: 1 - i * 0.22 }]}>
+                <View style={styles.boneFace} />
+                <View style={{ flex: 1 }}>
+                  <View style={[styles.boneLine, { width: '42%' }]} />
+                  <View style={[styles.boneLine, { width: '70%', marginTop: 9 }]} />
+                </View>
+              </View>
+            ))}
+          </View>
+        ) : empty ? (
           <FadeIn delay={100} style={styles.empty}>
             <View style={styles.emptyIcon}>
               <Ionicons name="chatbubble-outline" size={34} color={c.text} />
@@ -319,6 +325,9 @@ export default function MessagesScreen({ connections, heads, keys, onChanged, on
 
 const makeStyles = (c: Palette) =>
   StyleSheet.create({
+    bone: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingVertical: 10 },
+    boneFace: { width: 56, height: 56, borderRadius: 28, backgroundColor: c.card2 },
+    boneLine: { height: 12, borderRadius: 6, backgroundColor: c.card2 },
     root: { flex: 1, backgroundColor: c.bg },
     topBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, height: 48 },
     title: { color: c.text, fontSize: 24, fontWeight: '800', letterSpacing: -0.5 },

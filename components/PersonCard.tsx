@@ -42,7 +42,9 @@ export default function PersonCard({ person, width, shared, index, onPress, onMe
             <Image source={{ uri: person.avatar_url }} style={{ width, height }} />
           ) : (
             <View style={styles.noPhoto}>
-              <Text style={styles.initial}>{person.display_name.trim()[0]?.toUpperCase() ?? '?'}</Text>
+              <View style={styles.initialDisc}>
+                <Text style={styles.initial}>{person.display_name.trim()[0]?.toLocaleUpperCase('tr') ?? '?'}</Text>
+              </View>
             </View>
           )}
           <LinearGradient colors={photoShade} style={styles.shade} />
@@ -105,8 +107,17 @@ const makeStyles = (c: Palette) =>
       borderWidth: 1,
       borderColor: c.border,
     },
-    noPhoto: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-    initial: { color: 'rgba(255,255,255,0.9)', fontSize: 64, fontWeight: '800' },
+    // Baş harf, alttaki ad ve düğmeyle çakışmasın diye kartın üst yarısında durur.
+    noPhoto: { flex: 1, alignItems: 'center', paddingTop: '22%' },
+    initialDisc: {
+      width: 76,
+      height: 76,
+      borderRadius: 38,
+      backgroundColor: 'rgba(255,255,255,0.12)',
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    initial: { color: '#FFFFFF', fontSize: 34, fontWeight: '800' },
     shade: { position: 'absolute', left: 0, right: 0, bottom: 0, height: '55%' },
     info: { position: 'absolute', left: 12, right: 12, bottom: 56 },
     name: { color: '#fff', fontSize: 17, fontWeight: '800', letterSpacing: -0.2 },

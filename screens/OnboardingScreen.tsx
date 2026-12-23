@@ -18,7 +18,6 @@ import { LinearGradient } from 'expo-linear-gradient';
 import AnimatedButton from '../components/AnimatedButton';
 import AnimatedInput from '../components/AnimatedInput';
 import Avatar from '../components/Avatar';
-import Backdrop from '../components/Backdrop';
 import Chip from '../components/Chip';
 import PhotoPicker from '../components/PhotoPicker';
 import { cleanName, nameOk } from '../lib/authRules';
@@ -234,7 +233,6 @@ export default function OnboardingScreen({ userId, initial, onDone, onSignOut }:
 
   return (
     <View style={styles.flex}>
-      <Backdrop intensity={0.7} />
       <View style={styles.root}>
         {/* Üst çubuk */}
         <View style={[styles.top, { paddingTop: insets.top + 6 }]}>

@@ -8,7 +8,7 @@ type Props = { uri?: string | null; name: string; size: number; ring?: boolean }
 export default function Avatar({ uri, name, size, ring }: Props) {
   const c = useColors();
   const inner = ring ? size - 8 : size;
-  const initial = name.trim() ? name.trim()[0].toUpperCase() : '?';
+  const initial = name.trim() ? name.trim()[0].toLocaleUpperCase('tr') : '?';
 
   const face = uri ? (
     <Image source={{ uri }} style={{ width: inner, height: inner, borderRadius: inner / 2 }} />

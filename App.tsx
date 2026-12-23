@@ -6,7 +6,6 @@ import { useFonts } from 'expo-font';
 import { PlayfairDisplay_600SemiBold_Italic } from '@expo-google-fonts/playfair-display/600SemiBold_Italic';
 import type { Session } from '@supabase/supabase-js';
 import AnimatedButton from './components/AnimatedButton';
-import Backdrop from './components/Backdrop';
 import ErrorBoundary from './components/ErrorBoundary';
 import LegalSheet from './components/LegalSheet';
 import NotifPrime from './components/NotifPrime';
@@ -17,14 +16,15 @@ import SwipeBack from './components/SwipeBack';
 import TabBar from './components/TabBar';
 import type { TabKey } from './components/TabBar';
 import SplashIntro from './components/SplashIntro';
-import Warmup3D from './components/Warmup3D';
 import { Pane, Screen } from './components/Transition';
 import { ensureMyKeys, publishMyKey } from './lib/e2ee';
+import { friendly } from './lib/errors';
 import type { MyKeys } from './lib/e2ee';
 import { AYDINLATMA, KOSULLAR, LEGAL_VERSION } from './lib/legal';
 import { clearLock } from './lib/security/appLock';
 import type { LegalDoc } from './lib/legal';
 import { LocationProvider, useGps } from './lib/location';
+import { SafeAreaProvider, initialWindowMetrics } from 'react-native-safe-area-context';
 import * as Notifications from 'expo-notifications';
 import {
   ACTION_ACCEPT,
@@ -112,9 +112,11 @@ export default function App() {
   if (!fontsReady && !fontError) return <View style={{ flex: 1, backgroundColor: NAVY }} />;
   return (
     <ErrorBoundary>
-      <LocationProvider>
-        <AppShell />
-      </LocationProvider>
+      <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+        <LocationProvider>
+          <AppShell />
+        </LocationProvider>
+      </SafeAreaProvider>
     </ErrorBoundary>
   );
 }
@@ -131,6 +133,7 @@ function AppShell() {
   const [active, setActive] = useState<ActiveCheckin | null>(null);
   const [connections, setConnections] = useState<Connection[]>([]);
   const [heads, setHeads] = useState<ChatHead[]>([]);
+  const [connsLoaded, setConnsLoaded] = useState(false);
   const [keys, setKeys] = useState<MyKeys | null>(null);
   const [chatId, setChatId] = useState<string | null>(null); // açık sohbetin istek kimliği
   const [chatSeed, setChatSeed] = useState<Connection | null>(null); // listede henüz yoksa (yeni kabul)
@@ -228,6 +231,7 @@ function AppShell() {
       setActive(null);
       setConnections([]);
       setHeads([]);
+      setConnsLoaded(false);
       setKeys(null);
       setChatId(null);
       setAccount(null);
@@ -240,7 +244,10 @@ function AppShell() {
 
   const loadConnections = useCallback(async () => {
     const [conns, chats] = await Promise.all([supabase.rpc('my_connections'), supabase.rpc('my_chat_heads')]);
-    if (!conns.error) setConnections((conns.data ?? []) as Connection[]);
+    if (!conns.error) {
+      setConnections((conns.data ?? []) as Connection[]);
+      setConnsLoaded(true);
+    }
     if (!chats.error) setHeads((chats.data ?? []) as ChatHead[]);
   }, []);
 
@@ -499,7 +506,6 @@ function AppShell() {
       return (
         <View style={styles.center}>
           <StatusBar style={barStyle} />
-          <Backdrop />
           <ActivityIndicator size="large" color={c.accent} />
         </View>
       );
@@ -554,11 +560,10 @@ function AppShell() {
       return (
         <View style={styles.center}>
           <StatusBar style={barStyle} />
-          <Backdrop />
           <Text style={styles.errTitle}>Profil okunamadı</Text>
           <Text style={styles.msg}>
-            {loadError}
-            {'\n\n'}Veritabanı güncellemesi (supabase/migrations/002_profil_ve_harita.sql) henüz çalıştırılmamış olabilir.
+            {friendly(loadError, 'Profil bilgilerine şu an ulaşılamıyor. Biraz sonra tekrar dene.')}
+            {__DEV__ ? `\n\nGeliştirici notu: ${loadError}. supabase/migrations dosyalarının sırayla çalıştırıldığından emin ol.` : ''}
           </Text>
           <AnimatedButton title="Tekrar dene" onPress={loadState} style={{ marginTop: 20, alignSelf: 'stretch' }} />
           <AnimatedButton
@@ -612,11 +617,11 @@ function AppShell() {
         <StatusBar style={barStyle} />
 
         <LocationHeartbeat active={active} onEnded={loadActive} />
-      <Warmup3D />
 
         {/* Harita hep açık kalır (konum ve harita yeniden yüklenmesin diye sadece gizlenir) */}
         <Pane visible={tab === 'map'} keepMounted from={tabFrom}>
           <MapScreen
+            visible={tab === 'map' && !venueOpen && !chatConn && !notifOpen && !phoneOpen}
             active={active}
             onCheckedIn={async () => {
               await loadActive();
@@ -631,6 +636,7 @@ function AppShell() {
 
         <Pane visible={tab === 'messages'} from={tabFrom}>
           <MessagesScreen
+            loaded={connsLoaded}
             connections={connections}
             heads={heads}
             keys={keys}

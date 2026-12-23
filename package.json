@@ -9,7 +9,8 @@
     "android": "expo start --android",
     "ios": "expo start --ios",
     "typecheck": "tsc --noEmit",
-    "web": "node scripts/build-web.mjs"
+    "web": "node scripts/build-web.mjs",
+    "build:3d": "node scripts/build-3d.mjs"
   },
   "dependencies": {
     "@expo-google-fonts/playfair-display": "^0.4.2",
@@ -40,6 +41,7 @@
     "react": "19.3.0",
     "react-native": "0.88.0",
     "react-native-maps": "1.29.11",
+    "react-native-safe-area-context": "~5.10.1",
     "react-native-ssl-public-key-pinning": "^1.2.6",
     "react-native-svg": "15.16.0",
     "react-native-url-polyfill": "^2.0.0",
@@ -49,6 +51,8 @@
   "devDependencies": {
     "@types/aes-js": "3.1.4",
     "@types/react": "~19.3.0",
+    "esbuild": "^0.28.2",
+    "three": "^0.180.0",
     "typescript": "~6.0.3"
   }
 }
